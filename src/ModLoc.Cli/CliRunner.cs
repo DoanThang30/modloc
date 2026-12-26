@@ -1,4 +1,5 @@
 using ModLoc.Core.Abstractions;
+using ModLoc.Core.Config;
 using ModLoc.Core.Formats;
 using ModLoc.Core.Glossary;
 using ModLoc.Core.Linting;
@@ -16,27 +17,82 @@ public static class CliRunner
         TextWriter stdout,
         TextWriter stderr,
         ITranslationProvider? providerOverride = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TextReader? stdin = null)
     {
-        if (args.Length == 0 || args[0] is "--help" or "-h" or "help")
+        if (args.Length == 0)
+        {
+            if (stdin is not null && stdin != TextReader.Null)
+            {
+                InteractiveWizard wizard = new(stdin, stdout, stderr, providerOverride, cancellationToken);
+                return await wizard.RunPipelineAsync(
+                    ParsedOptions.Parse([]),
+                    prefilledInput: null,
+                    interactive: true,
+                    new ConfigStore());
+            }
+
+            WriteHelp(stdout);
+            return 0;
+        }
+
+        if (args[0] is "--help" or "-h" or "help")
         {
             WriteHelp(stdout);
             return 0;
         }
 
         string command = args[0].ToLowerInvariant();
-        ParsedOptions opts = ParseOptions(args.Skip(1).ToArray());
+        string[] rest = args.Skip(1).ToArray();
 
         try
         {
-            return command switch
+            switch (command)
             {
-                "scan" => HandleScan(opts, stdout, stderr),
-                "translate" => await HandleTranslateAsync(opts, stdout, stderr, providerOverride, cancellationToken),
-                "lint" => HandleLint(opts, stdout, stderr),
-                "build-submod" => HandleBuildSubmod(opts, stdout, stderr),
-                _ => UnknownCommand(command, stderr)
-            };
+                case "setup":
+                {
+                    ParsedOptions setupOpts = ParsedOptions.Parse(rest);
+                    ConfigStore configStore = new(setupOpts.Get("config"));
+                    TextReader setupIn = stdin ?? TextReader.Null;
+                    InteractiveWizard wizard = new(setupIn, stdout, stderr, providerOverride, cancellationToken);
+                    await wizard.RunSetupAsync(configStore);
+                    return 0;
+                }
+                case "run":
+                {
+                    string? positional = rest.Length > 0 && !rest[0].StartsWith("--", StringComparison.Ordinal)
+                        ? rest[0]
+                        : null;
+                    string[] optionArgs = positional is not null ? rest.Skip(1).ToArray() : rest;
+                    ParsedOptions runOpts = ParsedOptions.Parse(optionArgs);
+                    ConfigStore configStore = new(runOpts.Get("config"));
+                    bool interactive = stdin is not null && stdin != TextReader.Null && !runOpts.HasFlag("yes") && !runOpts.HasFlag("y");
+                    InteractiveWizard wizard = new(stdin ?? TextReader.Null, stdout, stderr, providerOverride, cancellationToken);
+                    return await wizard.RunPipelineAsync(runOpts, positional, interactive, configStore);
+                }
+                case "scan":
+                    return HandleScan(ParsedOptions.Parse(rest), stdout, stderr);
+                case "translate":
+                    return await HandleTranslateAsync(ParsedOptions.Parse(rest), stdout, stderr, providerOverride, cancellationToken);
+                case "lint":
+                    return HandleLint(ParsedOptions.Parse(rest), stdout, stderr);
+                case "build-submod":
+                    return HandleBuildSubmod(ParsedOptions.Parse(rest), stdout, stderr);
+                default:
+                {
+                    string maybePath = ModInputResolver.NormalizeUserInputPath(args[0]);
+                    if (!string.IsNullOrWhiteSpace(maybePath) && (Directory.Exists(maybePath) || File.Exists(maybePath)))
+                    {
+                        ParsedOptions dropOpts = ParsedOptions.Parse(rest);
+                        ConfigStore configStore = new(dropOpts.Get("config"));
+                        bool interactive = stdin is not null && stdin != TextReader.Null && !dropOpts.HasFlag("yes") && !dropOpts.HasFlag("y");
+                        InteractiveWizard wizard = new(stdin ?? TextReader.Null, stdout, stderr, providerOverride, cancellationToken);
+                        return await wizard.RunPipelineAsync(dropOpts, args[0], interactive, configStore);
+                    }
+
+                    return UnknownCommand(command, stderr);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -57,10 +113,12 @@ public static class CliRunner
         string workDir = opts.Get("work") ?? Path.Combine(Directory.GetCurrentDirectory(), ".modloc");
         int batchSize = int.TryParse(opts.Get("batch-size"), out int parsed) && parsed > 0 ? parsed : 40;
 
+        using ModInputResolution resolved = ModInputResolver.Resolve(modPath);
         ModScanner scanner = new();
-        ScanManifest manifest = scanner.Scan(modPath, workDir, batchSize);
+        ScanManifest manifest = scanner.Scan(resolved.ResolvedModRoot, workDir, batchSize);
 
         stdout.WriteLine($"Scan complete for: {manifest.ModRootPath}");
+        stdout.WriteLine($"  Input type:          {resolved.InputKind}");
         stdout.WriteLine($"  English files found: {manifest.TotalEnglishFiles}");
         stdout.WriteLine($"  Chinese files found: {manifest.TotalChineseFiles}");
         stdout.WriteLine($"  Queued CJK items:    {manifest.TotalQueuedItems}");
@@ -78,6 +136,8 @@ public static class CliRunner
         string workDir = opts.Get("work") ?? Path.Combine(Directory.GetCurrentDirectory(), ".modloc");
         string? glossaryPath = opts.Get("glossary");
         int maxRetries = int.TryParse(opts.Get("max-retries"), out int parsed) && parsed >= 0 ? parsed : 2;
+        ConfigStore configStore = new(opts.Get("config"));
+        ModLocConfig? savedConfig = configStore.Load();
 
         GlossaryMatcher? glossary = !string.IsNullOrWhiteSpace(glossaryPath)
             ? GlossaryMatcher.LoadFromFile(glossaryPath)
@@ -95,13 +155,16 @@ public static class CliRunner
             {
                 string baseUrl = opts.Get("base-url")
                     ?? Environment.GetEnvironmentVariable("MODLOC_BASE_URL")
+                    ?? savedConfig?.BaseUrl
                     ?? "https://api.openai.com/v1";
                 string model = opts.Get("model")
                     ?? Environment.GetEnvironmentVariable("MODLOC_MODEL")
+                    ?? savedConfig?.Model
                     ?? "gpt-4o-mini";
                 string? apiKey = opts.Get("api-key")
                     ?? Environment.GetEnvironmentVariable("MODLOC_API_KEY")
-                    ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+                    ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY")
+                    ?? savedConfig?.ApiKey;
 
                 ownedClient = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
                 provider = new OpenAiCompatibleProvider(ownedClient, new OpenAiProviderOptions
@@ -207,8 +270,14 @@ public static class CliRunner
         string workDir = opts.Get("work") ?? Path.Combine(Directory.GetCurrentDirectory(), ".modloc");
         string? customName = opts.Get("name");
 
+        using ModInputResolution resolved = ModInputResolver.Resolve(modPath);
         SubmodBuilder builder = new();
-        SubmodBuildResult result = builder.Build(modPath, workDir, outDir, customName);
+        SubmodBuildResult result = builder.Build(
+            resolved.ResolvedModRoot,
+            workDir,
+            outDir,
+            customName,
+            resolved.ModDisplayNameOverride);
 
         stdout.WriteLine($"Built submod: {result.DisplayName}");
         stdout.WriteLine($"  Submod folder: {result.SubmodDirectory}");
@@ -228,52 +297,29 @@ public static class CliRunner
     private static void WriteHelp(TextWriter stdout)
     {
         stdout.WriteLine("""
-            ModLoc - Localization Linter & Batch Pipeline CLI (Paradox / HOI4)
+            ModLoc - HOI4 Mod Localization Scanner, Linter & Translator
 
-            Usage:
+            Quick Start (Guided Interactive Mode):
+              modloc                     Launch interactive setup, scan, translate, and build wizard
+              modloc <folder|.zip|.mod>  Scan and translate a mod directly (supports drag-and-drop)
+              modloc setup               Configure translation provider (OpenAI, Gemini, DeepSeek, Ollama)
+
+            One-Command Pipeline:
+              modloc run <folder|.zip|.mod> [--mode submod|in-place] [--out <dir>] [--glossary <file>]
+                         [--work <dir>] [--name <submod-name>] [--scan-only] [--no-backup] [--yes]
+                         [--base-url <url>] [--model <name>] [--api-key <key>] [--batch-size <int>]
+                         [--max-retries <int>] [--config <path>]
+
+            Advanced Commands:
               modloc scan --mod <path> [--work <dir>] [--batch-size <int>]
-              modloc translate [--work <dir>] [--glossary <file>] [--base-url <url>] [--model <name>] [--api-key <key>] [--max-retries <int>]
+              modloc translate [--work <dir>] [--glossary <file>] [--base-url <url>] [--model <name>] [--api-key <key>] [--max-retries <int>] [--config <path>]
               modloc lint --target <file-or-dir> [--source <file>] [--check-cjk]
               modloc build-submod --mod <path> --out <dir> [--work <dir>] [--name <submod-name>]
 
             Environment variables:
-              MODLOC_BASE_URL   OpenAI-compatible endpoint base URL (default: https://api.openai.com/v1)
-              MODLOC_MODEL      Model identifier (default: gpt-4o-mini)
+              MODLOC_BASE_URL   OpenAI-compatible endpoint base URL (overrides saved config)
+              MODLOC_MODEL      Model identifier (overrides saved config)
               MODLOC_API_KEY    API key for the translation endpoint (falls back to OPENAI_API_KEY)
             """);
-    }
-
-    private static ParsedOptions ParseOptions(string[] args)
-    {
-        Dictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
-        HashSet<string> flags = new(StringComparer.OrdinalIgnoreCase);
-
-        for (int i = 0; i < args.Length; i++)
-        {
-            string token = args[i];
-            if (!token.StartsWith("--", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            string key = token[2..];
-            if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
-            {
-                values[key] = args[i + 1];
-                i++;
-            }
-            else
-            {
-                flags.Add(key);
-            }
-        }
-
-        return new ParsedOptions(values, flags);
-    }
-
-    private sealed class ParsedOptions(Dictionary<string, string> values, HashSet<string> flags)
-    {
-        public string? Get(string key) => values.TryGetValue(key, out string? v) ? v : null;
-        public bool HasFlag(string key) => flags.Contains(key);
     }
 }

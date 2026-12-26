@@ -17,40 +17,25 @@ public sealed partial class SubmodBuilder
 {
     private static readonly UTF8Encoding Utf8WithoutBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly ParadoxYmlFormat _format = new();
+    private readonly LocalizationMergeEngine _mergeEngine = new();
 
     public SubmodBuildResult Build(
         string modRootPath,
         string workDir,
         string outputRootDir,
-        string? customSubmodName = null)
+        string? customSubmodName = null,
+        string? originalModNameOverride = null)
     {
         string fullModRoot = Path.GetFullPath(modRootPath);
         string fullOutputRoot = Path.GetFullPath(outputRootDir);
 
-        (string originalModName, string supportedVersion) = ReadOriginalDescriptor(fullModRoot);
+        (string originalModName, string supportedVersion) = ReadOriginalDescriptor(fullModRoot, originalModNameOverride);
         string displayName = string.IsNullOrWhiteSpace(customSubmodName)
             ? $"{originalModName} English Translation"
             : customSubmodName.Trim();
         string folderName = SanitizeFolderName(displayName);
 
-        BatchStore store = new(workDir);
-        ScanManifest? manifest = store.LoadManifest();
-        IReadOnlyList<BatchFile> batches = store.LoadAllBatches();
-
-        Dictionary<string, List<BatchItem>> translatedByFile = batches
-            .SelectMany(b => b.Items)
-            .Where(i => i.Status == BatchItemStatus.Translated && !string.IsNullOrEmpty(i.TranslatedText))
-            .GroupBy(i => i.RelativeTargetFile.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
-
-        HashSet<string> targetFiles = new(translatedByFile.Keys, StringComparer.OrdinalIgnoreCase);
-        if (manifest is not null)
-        {
-            foreach (string passFile in manifest.PassThroughByTargetFile.Keys)
-            {
-                targetFiles.Add(passFile.Replace('\\', '/'));
-            }
-        }
+        IReadOnlyList<MergedLocalizationFile> mergedFiles = _mergeEngine.BuildMergedDocuments(fullModRoot, workDir);
 
         string submodDir = Path.Combine(fullOutputRoot, folderName);
         Directory.CreateDirectory(submodDir);
@@ -58,72 +43,13 @@ public sealed partial class SubmodBuilder
         int filesWritten = 0;
         int entriesApplied = 0;
 
-        foreach (string relPath in targetFiles.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+        foreach (MergedLocalizationFile merged in mergedFiles)
         {
-            Dictionary<string, BatchItem> translatedMap = translatedByFile.TryGetValue(relPath, out List<BatchItem>? list)
-                ? list.GroupBy(i => i.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Last(), StringComparer.Ordinal)
-                : new Dictionary<string, BatchItem>(StringComparer.Ordinal);
-
-            string sourceEnglishPath = Path.Combine(fullModRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
-            List<LocalizationEntry> outEntries = [];
-
-            if (File.Exists(sourceEnglishPath))
-            {
-                LocalizationDocument origDoc = _format.Parse(File.ReadAllBytes(sourceEnglishPath), relPath);
-                HashSet<string> replacedKeys = new(StringComparer.Ordinal);
-
-                foreach (LocalizationEntry orig in origDoc.Entries)
-                {
-                    if (translatedMap.TryGetValue(orig.Key, out BatchItem? replacement))
-                    {
-                        outEntries.Add(orig with { Value = replacement.TranslatedText! });
-                        replacedKeys.Add(orig.Key);
-                        entriesApplied++;
-                    }
-                    else
-                    {
-                        outEntries.Add(orig);
-                    }
-                }
-
-                // Append any keys that came from l_simp_chinese but were missing in l_english
-                foreach ((string key, BatchItem extra) in translatedMap)
-                {
-                    if (!replacedKeys.Contains(key))
-                    {
-                        outEntries.Add(new LocalizationEntry(key, extra.Version ?? 0, extra.TranslatedText!));
-                        entriesApplied++;
-                    }
-                }
-            }
-            else
-            {
-                if (manifest is not null
-                    && manifest.PassThroughByTargetFile.TryGetValue(relPath, out List<PassThroughEntry>? passEntries))
-                {
-                    foreach (PassThroughEntry p in passEntries)
-                    {
-                        outEntries.Add(new LocalizationEntry(p.Key, p.Version ?? 0, p.Value));
-                    }
-                }
-
-                foreach (BatchItem item in translatedMap.Values)
-                {
-                    outEntries.Add(new LocalizationEntry(item.Key, item.Version ?? 0, item.TranslatedText!));
-                    entriesApplied++;
-                }
-            }
-
-            if (outEntries.Count == 0)
-            {
-                continue;
-            }
-
-            LocalizationDocument outDoc = new("l_english", outEntries, HasUtf8Bom: true, relPath);
-            string destFile = Path.Combine(submodDir, relPath.Replace('/', Path.DirectorySeparatorChar));
+            string destFile = Path.Combine(submodDir, merged.RelativePath.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(destFile)!);
-            File.WriteAllBytes(destFile, _format.Serialize(outDoc));
+            File.WriteAllBytes(destFile, _format.Serialize(merged.Document));
             filesWritten++;
+            entriesApplied += merged.EntriesApplied;
         }
 
         string internalDescriptor = BuildDescriptorContent(displayName, originalModName, supportedVersion, includePath: false, folderName);
@@ -136,9 +62,13 @@ public sealed partial class SubmodBuilder
         return new SubmodBuildResult(submodDir, outerModPath, displayName, filesWritten, entriesApplied);
     }
 
-    private static (string Name, string SupportedVersion) ReadOriginalDescriptor(string modRootPath)
+    private static (string Name, string SupportedVersion) ReadOriginalDescriptor(
+        string modRootPath,
+        string? originalModNameOverride)
     {
-        string fallbackName = new DirectoryInfo(modRootPath).Name;
+        string fallbackName = !string.IsNullOrWhiteSpace(originalModNameOverride)
+            ? originalModNameOverride.Trim()
+            : new DirectoryInfo(modRootPath).Name;
         string descriptorPath = Path.Combine(modRootPath, "descriptor.mod");
         if (!File.Exists(descriptorPath))
         {

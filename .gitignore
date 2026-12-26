@@ -2,6 +2,9 @@ bin/
 obj/
 .vs/
 .modloc/
+publish/
+dist/
+modloc.config.json
 *.user
 TestResults/
 *.nupkg

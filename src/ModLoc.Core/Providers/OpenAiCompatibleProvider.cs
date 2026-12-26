@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -32,7 +33,10 @@ public sealed class OpenAiCompatibleProvider : ITranslationProvider
         IReadOnlyDictionary<string, string> matchedGlossary,
         CancellationToken cancellationToken = default)
     {
-        string endpoint = $"{_options.BaseUrl.TrimEnd('/')}/chat/completions";
+        string trimmedBase = _options.BaseUrl.TrimEnd('/');
+        string endpoint = trimmedBase.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
+            ? trimmedBase
+            : $"{trimmedBase}/chat/completions";
 
         string systemPrompt = """
             You are a game localization translator for Paradox Interactive / Hearts of Iron IV mods.
@@ -84,8 +88,11 @@ public sealed class OpenAiCompatibleProvider : ITranslationProvider
 
         if (!response.IsSuccessStatusCode)
         {
+            string hint = response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                ? " Check your API key or run 'modloc setup' to reconfigure."
+                : string.Empty;
             throw new InvalidOperationException(
-                $"Translation API returned HTTP {(int)response.StatusCode}: {responseText}");
+                $"Translation API returned HTTP {(int)response.StatusCode}: {responseText}{hint}");
         }
 
         using JsonDocument doc = JsonDocument.Parse(responseText);

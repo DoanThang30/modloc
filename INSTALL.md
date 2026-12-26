@@ -31,7 +31,7 @@ No coding tools or SDK installation required.
 1. Install the **.NET 10 SDK**: https://dotnet.microsoft.com/download/dotnet/10.0
 2. Clone the repository:
    ```bash
-   git clone https://github.com/<your-org>/modloc.git
+   git clone https://github.com/DoanThang30/modloc.git
    cd modloc
    ```
 3. Run the launcher script:

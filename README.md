@@ -44,7 +44,7 @@ modloc run "path/to/mod" --mode in-place --yes
 ### From Source (Git)
 
 ```bash
-git clone https://github.com/<your-org>/modloc.git
+git clone https://github.com/DoanThang30/modloc.git
 cd modloc
 
 # Windows: double-click run-modloc.bat (or run in terminal)

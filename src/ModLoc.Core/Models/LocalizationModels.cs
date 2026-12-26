@@ -62,7 +62,9 @@ public sealed class ScanManifest
     public int TotalEnglishFiles { get; set; }
     public int TotalChineseFiles { get; set; }
     public int TotalQueuedItems { get; set; }
+    public int AlreadyTranslatedItems { get; set; }
     public int TotalBatches { get; set; }
+    public int PendingBatches { get; set; }
     public Dictionary<string, List<PassThroughEntry>> PassThroughByTargetFile { get; set; } =
         new(StringComparer.OrdinalIgnoreCase);
 }

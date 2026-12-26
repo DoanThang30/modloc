@@ -21,13 +21,30 @@ public sealed class LocalizationMergeEngine
         ScanManifest? manifest = store.LoadManifest();
         IReadOnlyList<BatchFile> batches = store.LoadAllBatches();
 
-        Dictionary<string, List<BatchItem>> translatedByFile = batches
-            .SelectMany(b => b.Items)
-            .Where(i => i.Status == BatchItemStatus.Translated && !string.IsNullOrEmpty(i.TranslatedText))
-            .GroupBy(i => i.RelativeTargetFile.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, Dictionary<string, BatchItem>> translatedByFile = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> targetFiles = new(StringComparer.OrdinalIgnoreCase);
 
-        HashSet<string> targetFiles = new(translatedByFile.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (BatchFile batch in batches)
+        {
+            foreach (BatchItem item in batch.Items)
+            {
+                if (item.Status != BatchItemStatus.Translated || string.IsNullOrEmpty(item.TranslatedText))
+                {
+                    continue;
+                }
+
+                string relFile = item.RelativeTargetFile.Replace('\\', '/');
+                if (!translatedByFile.TryGetValue(relFile, out Dictionary<string, BatchItem>? map))
+                {
+                    map = new Dictionary<string, BatchItem>(StringComparer.Ordinal);
+                    translatedByFile[relFile] = map;
+                    targetFiles.Add(relFile);
+                }
+
+                map[item.Key] = item;
+            }
+        }
+
         if (manifest is not null)
         {
             foreach (string passFile in manifest.PassThroughByTargetFile.Keys)
@@ -40,79 +57,40 @@ public sealed class LocalizationMergeEngine
 
         foreach (string relPath in targetFiles.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
-            Dictionary<string, BatchItem> translatedMap = translatedByFile.TryGetValue(relPath, out List<BatchItem>? list)
-                ? list.GroupBy(i => i.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Last(), StringComparer.Ordinal)
-                : new Dictionary<string, BatchItem>(StringComparer.Ordinal);
+            translatedByFile.TryGetValue(relPath, out Dictionary<string, BatchItem>? translatedMap);
+            List<PassThroughEntry>? passEntries = null;
+            manifest?.PassThroughByTargetFile.TryGetValue(relPath, out passEntries);
 
             string sourceEnglishPath = Path.Combine(fullModRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
             List<LocalizationEntry> outEntries = [];
-            HashSet<string> existingOrAddedKeys = new(StringComparer.Ordinal);
+            HashSet<string> seenKeys = new(StringComparer.Ordinal);
             int fileEntriesApplied = 0;
 
             if (File.Exists(sourceEnglishPath))
             {
                 LocalizationDocument origDoc = _format.Parse(File.ReadAllBytes(sourceEnglishPath), relPath);
-
                 foreach (LocalizationEntry orig in origDoc.Entries)
                 {
-                    if (translatedMap.TryGetValue(orig.Key, out BatchItem? replacement))
+                    if (translatedMap is not null && translatedMap.TryGetValue(orig.Key, out BatchItem? replacement))
                     {
                         outEntries.Add(orig with { Value = replacement.TranslatedText! });
-                        existingOrAddedKeys.Add(orig.Key);
                         fileEntriesApplied++;
                     }
                     else
                     {
                         outEntries.Add(orig);
-                        existingOrAddedKeys.Add(orig.Key);
                     }
+
+                    seenKeys.Add(orig.Key);
                 }
 
-                // Append translated keys that came from l_simp_chinese but were missing in l_english
-                foreach ((string key, BatchItem extra) in translatedMap)
-                {
-                    if (existingOrAddedKeys.Add(key))
-                    {
-                        outEntries.Add(new LocalizationEntry(key, extra.Version ?? 0, extra.TranslatedText!));
-                        fileEntriesApplied++;
-                    }
-                }
-
-                // Also append non-CJK pass-through keys from l_simp_chinese missing in l_english
-                if (manifest is not null
-                    && manifest.PassThroughByTargetFile.TryGetValue(relPath, out List<PassThroughEntry>? passEntries))
-                {
-                    foreach (PassThroughEntry p in passEntries)
-                    {
-                        if (existingOrAddedKeys.Add(p.Key))
-                        {
-                            outEntries.Add(new LocalizationEntry(p.Key, p.Version ?? 0, p.Value));
-                        }
-                    }
-                }
+                fileEntriesApplied += AppendTranslatedMissing(outEntries, seenKeys, translatedMap);
+                AppendPassThroughMissing(outEntries, seenKeys, passEntries);
             }
             else
             {
-                if (manifest is not null
-                    && manifest.PassThroughByTargetFile.TryGetValue(relPath, out List<PassThroughEntry>? passEntries))
-                {
-                    foreach (PassThroughEntry p in passEntries)
-                    {
-                        if (existingOrAddedKeys.Add(p.Key))
-                        {
-                            outEntries.Add(new LocalizationEntry(p.Key, p.Version ?? 0, p.Value));
-                        }
-                    }
-                }
-
-                foreach (BatchItem item in translatedMap.Values)
-                {
-                    if (existingOrAddedKeys.Add(item.Key))
-                    {
-                        outEntries.Add(new LocalizationEntry(item.Key, item.Version ?? 0, item.TranslatedText!));
-                        fileEntriesApplied++;
-                    }
-                }
+                AppendPassThroughMissing(outEntries, seenKeys, passEntries);
+                fileEntriesApplied += AppendTranslatedMissing(outEntries, seenKeys, translatedMap);
             }
 
             if (outEntries.Count == 0)
@@ -125,5 +103,47 @@ public sealed class LocalizationMergeEngine
         }
 
         return merged;
+    }
+
+    private static int AppendTranslatedMissing(
+        List<LocalizationEntry> outEntries,
+        HashSet<string> seenKeys,
+        Dictionary<string, BatchItem>? translatedMap)
+    {
+        if (translatedMap is null)
+        {
+            return 0;
+        }
+
+        int added = 0;
+        foreach ((string key, BatchItem extra) in translatedMap)
+        {
+            if (seenKeys.Add(key))
+            {
+                outEntries.Add(new LocalizationEntry(key, extra.Version ?? 0, extra.TranslatedText!));
+                added++;
+            }
+        }
+
+        return added;
+    }
+
+    private static void AppendPassThroughMissing(
+        List<LocalizationEntry> outEntries,
+        HashSet<string> seenKeys,
+        List<PassThroughEntry>? passEntries)
+    {
+        if (passEntries is null)
+        {
+            return;
+        }
+
+        foreach (PassThroughEntry p in passEntries)
+        {
+            if (seenKeys.Add(p.Key))
+            {
+                outEntries.Add(new LocalizationEntry(p.Key, p.Version ?? 0, p.Value));
+            }
+        }
     }
 }

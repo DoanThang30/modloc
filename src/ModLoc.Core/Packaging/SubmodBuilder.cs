@@ -1,8 +1,5 @@
 using System.Text;
-using System.Text.RegularExpressions;
 using ModLoc.Core.Formats;
-using ModLoc.Core.Models;
-using ModLoc.Core.Pipeline;
 
 namespace ModLoc.Core.Packaging;
 
@@ -11,9 +8,10 @@ public sealed record SubmodBuildResult(
     string OuterModFilePath,
     string DisplayName,
     int FilesWritten,
-    int EntriesApplied);
+    int EntriesApplied,
+    IReadOnlyList<string> WrittenFiles);
 
-public sealed partial class SubmodBuilder
+public sealed class SubmodBuilder
 {
     private static readonly UTF8Encoding Utf8WithoutBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly ParadoxYmlFormat _format = new();
@@ -33,14 +31,14 @@ public sealed partial class SubmodBuilder
         string displayName = string.IsNullOrWhiteSpace(customSubmodName)
             ? $"{originalModName} English Translation"
             : customSubmodName.Trim();
-        string folderName = SanitizeFolderName(displayName);
+        string folderName = ModTextUtils.SanitizeIdentifier(displayName, "ModLoc_Submod");
 
         IReadOnlyList<MergedLocalizationFile> mergedFiles = _mergeEngine.BuildMergedDocuments(fullModRoot, workDir);
 
         string submodDir = Path.Combine(fullOutputRoot, folderName);
         Directory.CreateDirectory(submodDir);
 
-        int filesWritten = 0;
+        List<string> writtenFiles = new(mergedFiles.Count);
         int entriesApplied = 0;
 
         foreach (MergedLocalizationFile merged in mergedFiles)
@@ -48,7 +46,7 @@ public sealed partial class SubmodBuilder
             string destFile = Path.Combine(submodDir, merged.RelativePath.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(destFile)!);
             File.WriteAllBytes(destFile, _format.Serialize(merged.Document));
-            filesWritten++;
+            writtenFiles.Add(destFile);
             entriesApplied += merged.EntriesApplied;
         }
 
@@ -59,7 +57,7 @@ public sealed partial class SubmodBuilder
         string outerDescriptor = BuildDescriptorContent(displayName, originalModName, supportedVersion, includePath: true, folderName);
         File.WriteAllText(outerModPath, outerDescriptor, Utf8WithoutBom);
 
-        return new SubmodBuildResult(submodDir, outerModPath, displayName, filesWritten, entriesApplied);
+        return new SubmodBuildResult(submodDir, outerModPath, displayName, writtenFiles.Count, entriesApplied, writtenFiles);
     }
 
     private static (string Name, string SupportedVersion) ReadOriginalDescriptor(
@@ -76,11 +74,8 @@ public sealed partial class SubmodBuilder
         }
 
         string text = File.ReadAllText(descriptorPath);
-        Match nameMatch = NameRegex().Match(text);
-        Match versionMatch = SupportedVersionRegex().Match(text);
-
-        string name = nameMatch.Success ? nameMatch.Groups[1].Value : fallbackName;
-        string version = versionMatch.Success ? versionMatch.Groups[1].Value : "1.*";
+        string name = ModTextUtils.MatchDescriptorField(ModTextUtils.NameRegex(), text) ?? fallbackName;
+        string version = ModTextUtils.MatchDescriptorField(ModTextUtils.SupportedVersionRegex(), text) ?? "1.*";
         return (name, version);
     }
 
@@ -108,19 +103,4 @@ public sealed partial class SubmodBuilder
 
         return sb.ToString();
     }
-
-    private static string SanitizeFolderName(string name)
-    {
-        string cleaned = UnsafeFolderCharsRegex().Replace(name, string.Empty).Trim();
-        return string.IsNullOrWhiteSpace(cleaned) ? "ModLoc_Submod" : cleaned.Replace(' ', '_');
-    }
-
-    [GeneratedRegex(@"^\s*name\s*=\s*""([^""]+)""", RegexOptions.Multiline)]
-    private static partial Regex NameRegex();
-
-    [GeneratedRegex(@"^\s*supported_version\s*=\s*""([^""]+)""", RegexOptions.Multiline)]
-    private static partial Regex SupportedVersionRegex();
-
-    [GeneratedRegex(@"[^A-Za-z0-9_\- ]+")]
-    private static partial Regex UnsafeFolderCharsRegex();
 }

@@ -13,6 +13,8 @@ public sealed record TranslationRunSummary(
 
 public sealed class TranslationRunner
 {
+    private static readonly IReadOnlyDictionary<string, string> EmptyGlossary = new Dictionary<string, string>();
+
     public async Task<TranslationRunSummary> RunAsync(
         string workDir,
         ITranslationProvider provider,
@@ -50,7 +52,7 @@ public sealed class TranslationRunner
 
                 IReadOnlyDictionary<string, string> matchedGlossary = glossary is not null
                     ? glossary.MatchForTexts(remaining.Select(r => r.SourceText))
-                    : new Dictionary<string, string>();
+                    : EmptyGlossary;
 
                 List<TranslationPromptItem> promptItems = remaining
                     .Select(item => new TranslationPromptItem(

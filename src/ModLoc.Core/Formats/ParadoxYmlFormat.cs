@@ -7,8 +7,6 @@ namespace ModLoc.Core.Formats;
 
 public sealed partial class ParadoxYmlFormat : ILocalizationFormat
 {
-    private static readonly UTF8Encoding Utf8WithBom = new(encoderShouldEmitUTF8Identifier: true);
-
     public string FormatId => "paradox-yml";
 
     public bool CanHandle(string filePath)
@@ -26,24 +24,24 @@ public sealed partial class ParadoxYmlFormat : ILocalizationFormat
             && rawBytes[2] == 0xBF;
 
         string text = Encoding.UTF8.GetString(rawBytes, hasBom ? 3 : 0, rawBytes.Length - (hasBom ? 3 : 0));
-        string[] lines = text.Split(["\r\n", "\n"], StringSplitOptions.None);
 
         string header = string.Empty;
         List<LocalizationEntry> entries = [];
+        int lineNumber = 0;
 
-        for (int i = 0; i < lines.Length; i++)
+        foreach (ReadOnlySpan<char> rawLine in text.AsSpan().EnumerateLines())
         {
-            string line = lines[i];
-            int lineNumber = i + 1;
-            string trimmed = line.TrimStart();
+            lineNumber++;
+            ReadOnlySpan<char> trimmedSpan = rawLine.TrimStart();
 
-            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith('#'))
+            if (trimmedSpan.IsWhiteSpace() || trimmedSpan[0] == '#')
             {
                 continue;
             }
 
             if (header.Length == 0)
             {
+                string trimmed = trimmedSpan.ToString();
                 Match headerMatch = HeaderRegex().Match(trimmed);
                 if (headerMatch.Success)
                 {
@@ -52,6 +50,7 @@ public sealed partial class ParadoxYmlFormat : ILocalizationFormat
                 }
             }
 
+            string line = rawLine.ToString();
             Match prefixMatch = EntryPrefixRegex().Match(line);
             if (!prefixMatch.Success)
             {
@@ -106,11 +105,12 @@ public sealed partial class ParadoxYmlFormat : ILocalizationFormat
             sb.Append("\r\n");
         }
 
-        byte[] preamble = Utf8WithBom.GetPreamble();
-        byte[] body = Utf8WithBom.GetBytes(sb.ToString());
-        byte[] result = new byte[preamble.Length + body.Length];
-        Buffer.BlockCopy(preamble, 0, result, 0, preamble.Length);
-        Buffer.BlockCopy(body, 0, result, preamble.Length, body.Length);
+        string bodyText = sb.ToString();
+        byte[] result = new byte[3 + Encoding.UTF8.GetByteCount(bodyText)];
+        result[0] = 0xEF;
+        result[1] = 0xBB;
+        result[2] = 0xBF;
+        Encoding.UTF8.GetBytes(bodyText, result.AsSpan(3));
         return result;
     }
 
@@ -129,8 +129,8 @@ public sealed partial class ParadoxYmlFormat : ILocalizationFormat
                 continue;
             }
 
-            string remainder = line[(i + 1)..];
-            if (TrailingCommentOrEmptyRegex().IsMatch(remainder))
+            ReadOnlySpan<char> rem = line.AsSpan(i + 1).TrimStart();
+            if (rem.IsEmpty || rem[0] == '#')
             {
                 closingIndex = i;
             }
@@ -176,7 +176,4 @@ public sealed partial class ParadoxYmlFormat : ILocalizationFormat
 
     [GeneratedRegex(@"^\s*([A-Za-z0-9_.\-]+)\s*:(\d*)\s*""")]
     private static partial Regex EntryPrefixRegex();
-
-    [GeneratedRegex(@"^\s*(?:#.*)?$")]
-    private static partial Regex TrailingCommentOrEmptyRegex();
 }

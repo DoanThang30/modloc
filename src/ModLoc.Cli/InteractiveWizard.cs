@@ -1,12 +1,9 @@
 using ModLoc.Core.Abstractions;
 using ModLoc.Core.Config;
-using ModLoc.Core.Formats;
 using ModLoc.Core.Glossary;
-using ModLoc.Core.Linting;
 using ModLoc.Core.Models;
 using ModLoc.Core.Packaging;
 using ModLoc.Core.Pipeline;
-using ModLoc.Core.Providers;
 
 namespace ModLoc.Cli;
 
@@ -134,18 +131,10 @@ internal sealed class InteractiveWizard(
             }
         }
 
-        await stdout.WriteLineAsync();
-        await stdout.WriteLineAsync("Default output mode:");
-        await stdout.WriteLineAsync("  1. Standalone HOI4 Submod (Recommended - safe, survives Workshop updates)");
-        await stdout.WriteLineAsync("  2. In-Place Translation (modifies the mod folder directly with automatic backup)");
-        int defaultModeChoice = existing.DefaultOutputMode == OutputMode.InPlace ? 2 : 1;
-        string? modeRaw = await PromptAsync($"Select default output mode [1-2] (default {defaultModeChoice}): ");
-        OutputMode outputMode = modeRaw?.Trim() switch
-        {
-            "2" => OutputMode.InPlace,
-            "1" => OutputMode.Submod,
-            _ => existing.DefaultOutputMode
-        };
+        OutputMode outputMode = await PromptOutputModeAsync(
+            existing.DefaultOutputMode,
+            "Default output mode:",
+            "Select default output mode");
 
         ModLocConfig updated = new()
         {
@@ -277,11 +266,9 @@ internal sealed class InteractiveWizard(
             ModScanner scanner = new();
             ScanManifest manifest = scanner.Scan(resolved.ResolvedModRoot, workDir, batchSize);
 
-            BatchStore store = new(workDir);
-            IReadOnlyList<BatchFile> batches = store.LoadAllBatches();
-            int alreadyTranslated = batches.SelectMany(b => b.Items).Count(i => i.Status == BatchItemStatus.Translated);
-            int pendingItems = batches.SelectMany(b => b.Items).Count(i => i.Status != BatchItemStatus.Translated);
-            int pendingBatches = batches.Count(b => b.Items.Any(i => i.Status != BatchItemStatus.Translated));
+            int alreadyTranslated = manifest.AlreadyTranslatedItems;
+            int pendingItems = manifest.TotalQueuedItems - alreadyTranslated;
+            int pendingBatches = manifest.PendingBatches;
             int passThroughCount = manifest.PassThroughByTargetFile.Values.Sum(list => list.Count);
 
             await stdout.WriteLineAsync();
@@ -328,22 +315,11 @@ internal sealed class InteractiveWizard(
                     ? savedConfig.DefaultHoi4ModDir
                     : (Hoi4PathDetector.DetectExistingModDirectory() ?? Hoi4PathDetector.GetDefaultModDirectory());
 
-                if (!string.IsNullOrWhiteSpace(explicitOut))
-                {
-                    outDir = Path.GetFullPath(explicitOut);
-                }
-                else if (useInteractivePrompts)
-                {
-                    string? rawOut = await PromptAsync($"Submod output directory (default: {defaultSubmodOut}): ");
-                    string chosen = string.IsNullOrWhiteSpace(rawOut)
-                        ? defaultSubmodOut
-                        : ModInputResolver.NormalizeUserInputPath(rawOut);
-                    outDir = Path.GetFullPath(chosen);
-                }
-                else
-                {
-                    outDir = Path.GetFullPath(defaultSubmodOut);
-                }
+                outDir = await ResolveOutputDirAsync(
+                    explicitOut,
+                    defaultSubmodOut,
+                    $"Submod output directory (default: {defaultSubmodOut}): ",
+                    useInteractivePrompts);
             }
             else if (!resolved.CanApplyInPlace)
             {
@@ -351,24 +327,17 @@ internal sealed class InteractiveWizard(
                 string zipStem = Path.GetFileNameWithoutExtension(resolved.OriginalInputPath);
                 string defaultCopyDir = Path.Combine(zipDir, $"{zipStem}_translated");
 
-                if (!string.IsNullOrWhiteSpace(explicitOut))
-                {
-                    outDir = Path.GetFullPath(explicitOut);
-                }
-                else if (useInteractivePrompts)
+                if (string.IsNullOrWhiteSpace(explicitOut) && useInteractivePrompts)
                 {
                     await stdout.WriteLineAsync(
                         "Note: Input is a .zip archive, so ModLoc will write a translated mod folder copy instead of modifying the zip.");
-                    string? rawCopyOut = await PromptAsync($"Translated mod folder path (default: {defaultCopyDir}): ");
-                    string chosen = string.IsNullOrWhiteSpace(rawCopyOut)
-                        ? defaultCopyDir
-                        : ModInputResolver.NormalizeUserInputPath(rawCopyOut);
-                    outDir = Path.GetFullPath(chosen);
                 }
-                else
-                {
-                    outDir = Path.GetFullPath(defaultCopyDir);
-                }
+
+                outDir = await ResolveOutputDirAsync(
+                    explicitOut,
+                    defaultCopyDir,
+                    $"Translated mod folder path (default: {defaultCopyDir}): ",
+                    useInteractivePrompts);
             }
             else if (!noBackup)
             {
@@ -406,37 +375,10 @@ internal sealed class InteractiveWizard(
                     }
                 }
 
-                ITranslationProvider provider;
                 HttpClient? ownedClient = null;
                 try
                 {
-                    if (providerOverride is not null)
-                    {
-                        provider = providerOverride;
-                    }
-                    else
-                    {
-                        string baseUrl = opts.Get("base-url")
-                            ?? Environment.GetEnvironmentVariable("MODLOC_BASE_URL")
-                            ?? savedConfig?.BaseUrl
-                            ?? "https://api.openai.com/v1";
-                        string model = opts.Get("model")
-                            ?? Environment.GetEnvironmentVariable("MODLOC_MODEL")
-                            ?? savedConfig?.Model
-                            ?? "gpt-4o-mini";
-                        string? apiKey = opts.Get("api-key")
-                            ?? Environment.GetEnvironmentVariable("MODLOC_API_KEY")
-                            ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY")
-                            ?? savedConfig?.ApiKey;
-
-                        ownedClient = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-                        provider = new OpenAiCompatibleProvider(ownedClient, new OpenAiProviderOptions
-                        {
-                            BaseUrl = baseUrl,
-                            Model = model,
-                            ApiKey = apiKey
-                        });
-                    }
+                    ITranslationProvider provider = CliRunner.CreateProvider(opts, savedConfig, providerOverride, out ownedClient);
 
                     await stdout.WriteLineAsync();
                     TranslationRunner runner = new();
@@ -487,8 +429,7 @@ internal sealed class InteractiveWizard(
 
             // Step G: Build output
             await stdout.WriteLineAsync();
-            string lintRootDir;
-            List<string> filesToLint = [];
+            IReadOnlyList<string> filesToLint;
             int filesWritten;
             int entriesApplied;
             string outputSummaryPath;
@@ -505,13 +446,7 @@ internal sealed class InteractiveWizard(
                     submodName,
                     resolved.ModDisplayNameOverride);
 
-                lintRootDir = Path.Combine(buildResult.SubmodDirectory, "localisation");
-                if (Directory.Exists(lintRootDir))
-                {
-                    filesToLint.AddRange(Directory.GetFiles(lintRootDir, "*.yml", SearchOption.AllDirectories)
-                        .OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
-                }
-
+                filesToLint = buildResult.WrittenFiles;
                 filesWritten = buildResult.FilesWritten;
                 entriesApplied = buildResult.EntriesApplied;
                 outputSummaryPath = buildResult.SubmodDirectory;
@@ -520,28 +455,12 @@ internal sealed class InteractiveWizard(
             }
             else
             {
-                LocalizationMergeEngine mergeEngine = new();
-                IReadOnlyList<MergedLocalizationFile> mergedPreview = mergeEngine.BuildMergedDocuments(
-                    resolved.ResolvedModRoot,
-                    workDir);
-
                 InPlaceModApplier applier = new();
                 InPlaceApplyResult applyResult = resolved.CanApplyInPlace
                     ? applier.Apply(resolved.ResolvedModRoot, workDir, createBackup: !noBackup)
                     : applier.ApplyToCopy(resolved.ResolvedModRoot, workDir, outDir);
 
-                lintRootDir = applyResult.TargetDirectory;
-                foreach (MergedLocalizationFile m in mergedPreview)
-                {
-                    string candidate = Path.Combine(
-                        applyResult.TargetDirectory,
-                        m.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-                    if (File.Exists(candidate))
-                    {
-                        filesToLint.Add(candidate);
-                    }
-                }
-
+                filesToLint = applyResult.WrittenFiles;
                 filesWritten = applyResult.FilesWritten;
                 entriesApplied = applyResult.EntriesApplied;
                 outputSummaryPath = applyResult.TargetDirectory;
@@ -559,34 +478,12 @@ internal sealed class InteractiveWizard(
             }
 
             // Step H: Automatic post-build lint
-            ParadoxYmlFormat format = new();
-            int lintErrors = 0;
-            int lintWarnings = 0;
-
-            foreach (string file in filesToLint)
-            {
-                LocalizationDocument doc = format.Parse(File.ReadAllBytes(file), file);
-                IReadOnlyList<LintIssue> issues = TokenLinter.LintDocument(
-                    doc,
-                    referenceSourceDoc: null,
-                    requireUtf8Bom: true,
-                    checkUntranslatedCjk: true);
-
-                foreach (LintIssue issue in issues)
-                {
-                    if (issue.Severity == LintSeverity.Error)
-                    {
-                        lintErrors++;
-                        string location = issue.LineNumber.HasValue ? $":{issue.LineNumber.Value}" : string.Empty;
-                        string keyText = !string.IsNullOrEmpty(issue.Key) ? $" [{issue.Key}]" : string.Empty;
-                        await stdout.WriteLineAsync($"[ERROR] {file}{location}{keyText} {issue.Code}: {issue.Message}");
-                    }
-                    else
-                    {
-                        lintWarnings++;
-                    }
-                }
-            }
+            (int lintErrors, int lintWarnings) = CliRunner.LintFiles(
+                filesToLint,
+                stdout,
+                referenceSourceDoc: null,
+                checkCjk: true,
+                printWarnings: false);
 
             await stdout.WriteLineAsync();
             await stdout.WriteLineAsync("=== Done ===");
@@ -654,18 +551,46 @@ internal sealed class InteractiveWizard(
             return defaultMode;
         }
 
+        return await PromptOutputModeAsync(defaultMode, "Choose output mode:", "Output mode");
+    }
+
+    private async Task<OutputMode> PromptOutputModeAsync(OutputMode defaultMode, string heading, string label)
+    {
         await stdout.WriteLineAsync();
-        await stdout.WriteLineAsync("Choose output mode:");
+        await stdout.WriteLineAsync(heading);
         await stdout.WriteLineAsync("  1. Standalone HOI4 Submod (Recommended - safe, survives Workshop updates)");
         await stdout.WriteLineAsync("  2. In-Place Translation (modifies the mod folder directly with automatic backup)");
         int defaultNum = defaultMode == OutputMode.InPlace ? 2 : 1;
-        string? choice = await PromptAsync($"Output mode [1-2] (default {defaultNum}): ");
+        string? choice = await PromptAsync($"{label} [1-2] (default {defaultNum}): ");
         return choice?.Trim() switch
         {
             "2" => OutputMode.InPlace,
             "1" => OutputMode.Submod,
             _ => defaultMode
         };
+    }
+
+    private async Task<string> ResolveOutputDirAsync(
+        string? explicitOut,
+        string defaultDir,
+        string prompt,
+        bool interactive)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitOut))
+        {
+            return Path.GetFullPath(explicitOut);
+        }
+
+        if (!interactive)
+        {
+            return Path.GetFullPath(defaultDir);
+        }
+
+        string? rawOut = await PromptAsync(prompt);
+        string chosen = string.IsNullOrWhiteSpace(rawOut)
+            ? defaultDir
+            : ModInputResolver.NormalizeUserInputPath(rawOut);
+        return Path.GetFullPath(chosen);
     }
 
     private async Task<string?> PromptAsync(string message)

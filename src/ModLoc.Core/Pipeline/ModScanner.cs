@@ -37,13 +37,19 @@ public sealed class ModScanner
         foreach (string file in ymlFiles)
         {
             string relPath = Path.GetRelativePath(fullModRoot, file).Replace('\\', '/');
-            byte[] rawBytes = File.ReadAllBytes(file);
+            bool isEnglish = relPath.EndsWith("_l_english.yml", StringComparison.OrdinalIgnoreCase);
+            bool isChinese = !isEnglish && relPath.EndsWith("_l_simp_chinese.yml", StringComparison.OrdinalIgnoreCase);
+            if (!isEnglish && !isChinese)
+            {
+                continue;
+            }
 
-            if (relPath.EndsWith("_l_english.yml", StringComparison.OrdinalIgnoreCase))
+            byte[] rawBytes = File.ReadAllBytes(file);
+            if (isEnglish)
             {
                 englishDocs[relPath] = _format.Parse(rawBytes, relPath);
             }
-            else if (relPath.EndsWith("_l_simp_chinese.yml", StringComparison.OrdinalIgnoreCase))
+            else
             {
                 chineseDocs[relPath] = _format.Parse(rawBytes, relPath);
             }
@@ -143,7 +149,9 @@ public sealed class ModScanner
             TotalEnglishFiles = englishDocs.Count,
             TotalChineseFiles = chineseDocs.Count,
             TotalQueuedItems = queued.Count,
+            AlreadyTranslatedItems = queued.Count(i => i.Status == BatchItemStatus.Translated),
             TotalBatches = batches.Count,
+            PendingBatches = batches.Count(b => b.Items.Any(i => i.Status != BatchItemStatus.Translated)),
             PassThroughByTargetFile = passThrough
         };
 

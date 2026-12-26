@@ -43,7 +43,7 @@ public static class CliRunner
         }
 
         string command = args[0].ToLowerInvariant();
-        string[] rest = args.Skip(1).ToArray();
+        string[] rest = args[1..];
 
         try
         {
@@ -63,7 +63,7 @@ public static class CliRunner
                     string? positional = rest.Length > 0 && !rest[0].StartsWith("--", StringComparison.Ordinal)
                         ? rest[0]
                         : null;
-                    string[] optionArgs = positional is not null ? rest.Skip(1).ToArray() : rest;
+                    string[] optionArgs = positional is not null ? rest[1..] : rest;
                     ParsedOptions runOpts = ParsedOptions.Parse(optionArgs);
                     ConfigStore configStore = new(runOpts.Get("config"));
                     bool interactive = stdin is not null && stdin != TextReader.Null && !runOpts.HasFlag("yes") && !runOpts.HasFlag("y");
@@ -143,37 +143,10 @@ public static class CliRunner
             ? GlossaryMatcher.LoadFromFile(glossaryPath)
             : null;
 
-        ITranslationProvider provider;
         HttpClient? ownedClient = null;
         try
         {
-            if (providerOverride is not null)
-            {
-                provider = providerOverride;
-            }
-            else
-            {
-                string baseUrl = opts.Get("base-url")
-                    ?? Environment.GetEnvironmentVariable("MODLOC_BASE_URL")
-                    ?? savedConfig?.BaseUrl
-                    ?? "https://api.openai.com/v1";
-                string model = opts.Get("model")
-                    ?? Environment.GetEnvironmentVariable("MODLOC_MODEL")
-                    ?? savedConfig?.Model
-                    ?? "gpt-4o-mini";
-                string? apiKey = opts.Get("api-key")
-                    ?? Environment.GetEnvironmentVariable("MODLOC_API_KEY")
-                    ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY")
-                    ?? savedConfig?.ApiKey;
-
-                ownedClient = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-                provider = new OpenAiCompatibleProvider(ownedClient, new OpenAiProviderOptions
-                {
-                    BaseUrl = baseUrl,
-                    Model = model,
-                    ApiKey = apiKey
-                });
-            }
+            ITranslationProvider provider = CreateProvider(opts, savedConfig, providerOverride, out ownedClient);
 
             TranslationRunner runner = new();
             TranslationRunSummary summary = await runner.RunAsync(
@@ -229,32 +202,89 @@ public static class CliRunner
             ? format.Parse(File.ReadAllBytes(sourcePath), sourcePath)
             : null;
 
+        (int errorCount, int warningCount) = LintFiles(targetFiles, stdout, singleSource, checkCjk, printWarnings: true);
+
+        stdout.WriteLine($"Linted {targetFiles.Count} file(s): {errorCount} error(s), {warningCount} warning(s).");
+        return errorCount > 0 ? 1 : 0;
+    }
+
+    internal static ITranslationProvider CreateProvider(
+        ParsedOptions opts,
+        ModLocConfig? savedConfig,
+        ITranslationProvider? providerOverride,
+        out HttpClient? ownedClient)
+    {
+        if (providerOverride is not null)
+        {
+            ownedClient = null;
+            return providerOverride;
+        }
+
+        string baseUrl = opts.Get("base-url")
+            ?? Environment.GetEnvironmentVariable("MODLOC_BASE_URL")
+            ?? savedConfig?.BaseUrl
+            ?? "https://api.openai.com/v1";
+        string model = opts.Get("model")
+            ?? Environment.GetEnvironmentVariable("MODLOC_MODEL")
+            ?? savedConfig?.Model
+            ?? "gpt-4o-mini";
+        string? apiKey = opts.Get("api-key")
+            ?? Environment.GetEnvironmentVariable("MODLOC_API_KEY")
+            ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY")
+            ?? savedConfig?.ApiKey;
+
+        ownedClient = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+        return new OpenAiCompatibleProvider(ownedClient, new OpenAiProviderOptions
+        {
+            BaseUrl = baseUrl,
+            Model = model,
+            ApiKey = apiKey
+        });
+    }
+
+    internal static (int Errors, int Warnings) LintFiles(
+        IReadOnlyList<string> files,
+        TextWriter stdout,
+        LocalizationDocument? referenceSourceDoc,
+        bool checkCjk,
+        bool printWarnings)
+    {
+        ParadoxYmlFormat format = new();
         int errorCount = 0;
         int warningCount = 0;
 
-        foreach (string file in targetFiles)
+        foreach (string file in files)
         {
             LocalizationDocument doc = format.Parse(File.ReadAllBytes(file), file);
             IReadOnlyList<LintIssue> issues = TokenLinter.LintDocument(
                 doc,
-                singleSource,
+                referenceSourceDoc,
                 requireUtf8Bom: true,
                 checkUntranslatedCjk: checkCjk);
 
             foreach (LintIssue issue in issues)
             {
-                string level = issue.Severity == LintSeverity.Error ? "ERROR" : "WARN";
-                if (issue.Severity == LintSeverity.Error) errorCount++;
-                else warningCount++;
+                if (issue.Severity == LintSeverity.Error)
+                {
+                    errorCount++;
+                }
+                else
+                {
+                    warningCount++;
+                    if (!printWarnings)
+                    {
+                        continue;
+                    }
+                }
 
+                string level = issue.Severity == LintSeverity.Error ? "ERROR" : "WARN";
                 string location = issue.LineNumber.HasValue ? $":{issue.LineNumber.Value}" : string.Empty;
                 string keyText = !string.IsNullOrEmpty(issue.Key) ? $" [{issue.Key}]" : string.Empty;
                 stdout.WriteLine($"[{level}] {file}{location}{keyText} {issue.Code}: {issue.Message}");
             }
         }
 
-        stdout.WriteLine($"Linted {targetFiles.Count} file(s): {errorCount} error(s), {warningCount} warning(s).");
-        return errorCount > 0 ? 1 : 0;
+        return (errorCount, warningCount);
     }
 
     private static int HandleBuildSubmod(ParsedOptions opts, TextWriter stdout, TextWriter stderr)

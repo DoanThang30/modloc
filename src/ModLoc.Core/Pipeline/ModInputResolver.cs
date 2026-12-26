@@ -1,5 +1,4 @@
 using System.IO.Compression;
-using System.Text.RegularExpressions;
 using ModLoc.Core.Packaging;
 
 namespace ModLoc.Core.Pipeline;
@@ -62,7 +61,7 @@ public sealed class ModInputResolution : IDisposable
     }
 }
 
-public static partial class ModInputResolver
+public static class ModInputResolver
 {
     public static string NormalizeUserInputPath(string rawInput)
     {
@@ -139,9 +138,9 @@ public static partial class ModInputResolver
     private static ModInputResolution ResolveModDescriptorFile(string modFilePath, string? hoi4UserDataDirOverride)
     {
         string text = File.ReadAllText(modFilePath);
-        string? name = MatchValue(NameRegex(), text);
-        string? targetPath = MatchValue(PathRegex(), text);
-        string? archivePath = MatchValue(ArchiveRegex(), text);
+        string? name = ModTextUtils.MatchDescriptorField(ModTextUtils.NameRegex(), text);
+        string? targetPath = ModTextUtils.MatchDescriptorField(ModTextUtils.PathRegex(), text);
+        string? archivePath = ModTextUtils.MatchDescriptorField(ModTextUtils.ArchiveRegex(), text);
 
         string modFileDir = Path.GetDirectoryName(modFilePath)!;
         string hoi4UserData = string.IsNullOrWhiteSpace(hoi4UserDataDirOverride)
@@ -320,19 +319,4 @@ public static partial class ModInputResolver
 
         return current;
     }
-
-    private static string? MatchValue(Regex regex, string text)
-    {
-        Match m = regex.Match(text);
-        return m.Success ? m.Groups[1].Value.Trim() : null;
-    }
-
-    [GeneratedRegex(@"^\s*name\s*=\s*""([^""]+)""", RegexOptions.Multiline)]
-    private static partial Regex NameRegex();
-
-    [GeneratedRegex(@"^\s*path\s*=\s*""([^""]+)""", RegexOptions.Multiline)]
-    private static partial Regex PathRegex();
-
-    [GeneratedRegex(@"^\s*archive\s*=\s*""([^""]+)""", RegexOptions.Multiline)]
-    private static partial Regex ArchiveRegex();
 }

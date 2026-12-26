@@ -70,6 +70,46 @@ public sealed class ModScannerAndBatchTests : IDisposable
     }
 
     [Fact]
+    public void Scan_SkipsUnrelatedLanguagesAndPopulatesManifestCounters()
+    {
+        string modDir = Path.Combine(_tempRoot, "lang_mod");
+        string workDir = Path.Combine(_tempRoot, "lang_work");
+        ParadoxYmlFormat format = new();
+
+        string enPath = Path.Combine(modDir, "localisation", "english", "core_l_english.yml");
+        string ruPath = Path.Combine(modDir, "localisation", "russian", "core_l_russian.yml");
+        Directory.CreateDirectory(Path.GetDirectoryName(enPath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(ruPath)!);
+
+        File.WriteAllBytes(enPath, format.Serialize(new LocalizationDocument(
+            "l_english",
+            [
+                new LocalizationEntry("a", 0, "中文一"),
+                new LocalizationEntry("b", 0, "中文二")
+            ],
+            HasUtf8Bom: true)));
+        File.WriteAllBytes(ruPath, [0xFF, 0xFE, 0x00, 0x01]);
+
+        ModScanner scanner = new();
+        ScanManifest first = scanner.Scan(modDir, workDir, batchSize: 1);
+        Assert.Equal(1, first.TotalEnglishFiles);
+        Assert.Equal(0, first.TotalChineseFiles);
+        Assert.Equal(2, first.TotalQueuedItems);
+        Assert.Equal(0, first.AlreadyTranslatedItems);
+        Assert.Equal(2, first.PendingBatches);
+
+        BatchStore store = new(workDir);
+        IReadOnlyList<BatchFile> batches = store.LoadAllBatches();
+        batches[0].Items[0].TranslatedText = "One";
+        batches[0].Items[0].Status = BatchItemStatus.Translated;
+        store.SaveBatch(batches[0]);
+
+        ScanManifest second = scanner.Scan(modDir, workDir, batchSize: 1);
+        Assert.Equal(1, second.AlreadyTranslatedItems);
+        Assert.Equal(1, second.PendingBatches);
+    }
+
+    [Fact]
     public void GlossaryMatcher_LoadsCsvAndFiltersToActiveBatchTerms()
     {
         string csvPath = Path.Combine(_tempRoot, "glossary.csv");

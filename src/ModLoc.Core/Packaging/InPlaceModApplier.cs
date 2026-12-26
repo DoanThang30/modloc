@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using ModLoc.Core.Formats;
+using ModLoc.Core.Pipeline;
 
 namespace ModLoc.Core.Packaging;
 
@@ -11,9 +11,10 @@ public sealed record InPlaceApplyResult(
     int FilesWritten,
     int FilesBackedUp,
     int EntriesApplied,
-    bool WroteCopyInsteadOfInPlace);
+    bool WroteCopyInsteadOfInPlace,
+    IReadOnlyList<string> WrittenFiles);
 
-public sealed partial class InPlaceModApplier
+public sealed class InPlaceModApplier
 {
     private readonly ParadoxYmlFormat _format = new();
     private readonly LocalizationMergeEngine _mergeEngine = new();
@@ -37,7 +38,7 @@ public sealed partial class InPlaceModApplier
 
         if (createBackup && mergedFiles.Count > 0)
         {
-            string modName = SanitizeName(new DirectoryInfo(fullModRoot).Name);
+            string modName = ModTextUtils.SanitizeIdentifier(new DirectoryInfo(fullModRoot).Name, "mod");
             string baseBackupRoot = string.IsNullOrWhiteSpace(backupRootDir)
                 ? Path.Combine(Path.GetFullPath(workDir), "backups")
                 : Path.GetFullPath(backupRootDir);
@@ -81,11 +82,11 @@ public sealed partial class InPlaceModApplier
 
             File.WriteAllText(
                 Path.Combine(backupDir, "backup_manifest.json"),
-                JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }),
+                JsonSerializer.Serialize(manifest, BatchStore.JsonOptions),
                 Encoding.UTF8);
         }
 
-        int filesWritten = 0;
+        List<string> writtenFiles = new(mergedFiles.Count);
         int entriesApplied = 0;
 
         foreach (MergedLocalizationFile merged in mergedFiles)
@@ -93,17 +94,18 @@ public sealed partial class InPlaceModApplier
             string destFile = Path.Combine(fullModRoot, merged.RelativePath.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(destFile)!);
             File.WriteAllBytes(destFile, _format.Serialize(merged.Document));
-            filesWritten++;
+            writtenFiles.Add(destFile);
             entriesApplied += merged.EntriesApplied;
         }
 
         return new InPlaceApplyResult(
             fullModRoot,
             backupDir,
-            filesWritten,
+            writtenFiles.Count,
             filesBackedUp,
             entriesApplied,
-            WroteCopyInsteadOfInPlace: false);
+            WroteCopyInsteadOfInPlace: false,
+            writtenFiles);
     }
 
     public InPlaceApplyResult ApplyToCopy(string modRootPath, string workDir, string destinationModDir)
@@ -133,13 +135,4 @@ public sealed partial class InPlaceModApplier
             CopyDirectoryRecursive(subDir, destSubDir);
         }
     }
-
-    private static string SanitizeName(string name)
-    {
-        string cleaned = UnsafeCharsRegex().Replace(name, string.Empty).Trim();
-        return string.IsNullOrWhiteSpace(cleaned) ? "mod" : cleaned.Replace(' ', '_');
-    }
-
-    [GeneratedRegex(@"[^A-Za-z0-9_\- ]+")]
-    private static partial Regex UnsafeCharsRegex();
 }

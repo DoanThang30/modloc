@@ -1,8 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
+using ModLoc.Core.Packaging;
+using ModLoc.Core.Pipeline;
 
 namespace ModLoc.Core.Config;
 
@@ -84,15 +84,9 @@ public sealed class ModLocConfig
     public int MaxRetries { get; set; } = 2;
 }
 
-public sealed partial class ConfigStore
+public sealed class ConfigStore
 {
-    public static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-        Converters = { new JsonStringEnumConverter() }
-    };
+    public static JsonSerializerOptions JsonOptions => BatchStore.JsonOptions;
 
     public string ConfigPath { get; }
     public string DataDirectory => Path.GetDirectoryName(ConfigPath) ?? GetDefaultDataDirectory();
@@ -177,23 +171,8 @@ public sealed partial class ConfigStore
         byte[] hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedPath));
         string shortHash = Convert.ToHexString(hashBytes).ToLowerInvariant()[..8];
 
-        string sanitized = SanitizeSegment(displayName);
+        string sanitized = ModTextUtils.SanitizeIdentifier(displayName, "mod", maxLength: 48);
         string root = string.IsNullOrWhiteSpace(dataRoot) ? GetDefaultDataDirectory() : Path.GetFullPath(dataRoot);
         return Path.Combine(root, "work", $"{sanitized}_{shortHash}");
     }
-
-    private static string SanitizeSegment(string name)
-    {
-        string cleaned = UnsafeCharsRegex().Replace(name, string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(cleaned))
-        {
-            return "mod";
-        }
-
-        string underscored = cleaned.Replace(' ', '_');
-        return underscored.Length > 48 ? underscored[..48] : underscored;
-    }
-
-    [GeneratedRegex(@"[^A-Za-z0-9_\- ]+")]
-    private static partial Regex UnsafeCharsRegex();
 }
